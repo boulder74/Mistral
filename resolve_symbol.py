@@ -520,9 +520,12 @@ def fill_project_vars(elem):
 
 def rename_letter_suffixes(elem):
     """Replace trailing variant letter suffixes in element Name/VisualName
-    (digit followed by a lowercase letter, e.g. Lock04a) with numeric
-    suffixes: a -> _1, b -> _2, c -> _3, ..."""
+    (digit followed by a lowercase letter, e.g. Lock04a) with sequential
+    numeric suffixes per base name: the variants of each base are sorted by
+    their letter and numbered _1, _2, ... (e.g. Lock01c -> Lock01_1,
+    Lock01d -> Lock01_2)."""
     pattern = re.compile(r'^(.*\d)([a-z])$')
+    variants = {}
     for e in elem.iter():
         if not e.tag.startswith('Elements_'):
             continue
@@ -532,8 +535,18 @@ def rename_letter_suffixes(elem):
                 continue
             m = pattern.match(n.text)
             if m:
-                idx = ord(m.group(2)) - ord('a') + 1
-                n.text = f'{m.group(1)}_{idx}'
+                variants.setdefault(m.group(1), set()).add((m.group(2), n.text))
+    mapping = {}
+    for base, items in variants.items():
+        for i, (letter, full) in enumerate(sorted(items), start=1):
+            mapping[full] = f'{base}_{i}'
+    for e in elem.iter():
+        if not e.tag.startswith('Elements_'):
+            continue
+        for tag in ('Name', 'VisualName'):
+            n = e.find(tag)
+            if n is not None and n.text in mapping:
+                n.text = mapping[n.text]
 
 
 def enforce_original_size(elem):
