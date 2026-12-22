@@ -11,7 +11,9 @@ Rules implemented (derived from Buffer_1_Compact -> Buffer_1_Compact_Resolved):
    are applied at every reference level and composed across levels.
    Each text node is substituted exactly once with its composed substitution set.
 5. Assembly groups (HMI_Assembly_*) define a default substitution derived from
-   their name: Dummy -> <last>__<second-to-last> (Subst:RelProps).
+   their name: Dummy -> <variant>__<type>, where <type> is the word after
+   HMI_Assembly_ and <variant> everything after it (Subst:RelProps).
+   A reference's own substitution takes priority over inherited ones.
 6. GEOMETRY: zenon scales the linked symbol's content to the reference frame.
    scale = reference.Width/Height / symbol.OriginalWidth/OriginalHeight.
    This scaling is composed across all nesting levels and applied to
@@ -134,7 +136,9 @@ def make_substituter(source, destination, match_case=False):
 
 
 def element_substitutions(elem, inherited):
-    subs = list(inherited)
+    # The element's own substitution comes first so that it wins over
+    # inherited ones with the same source literal (innermost wins).
+    subs = []
     src = elem.find('SubstituteSource')
     dst = elem.find('SubstituteDestination')
     if src is not None and dst is not None and src.text and dst.text is not None:
@@ -143,6 +147,7 @@ def element_substitutions(elem, inherited):
         match_case = mc is not None and mc.text == 'TRUE'
         on_name = on is not None and on.text == 'TRUE'
         subs.append((make_substituter(src.text, dst.text, match_case), on_name))
+    subs.extend(inherited)
     return subs
 
 
@@ -436,16 +441,24 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
     for c in own_children(node):
         node.remove(c)
     # Assembly groups (HMI_Assembly_*) define a default substitution derived
-    # from their name: Dummy -> <last>__<second-to-last> (Subst:RelProps).
-    # A trailing variant letter (e.g. Lock04a) is stripped, so linked variables
-    # do not carry the letter index and may be shared between variants.
+    # from their name: Dummy -> <variant>__<type>, where <type> is the word
+    # after HMI_Assembly_ and <variant> everything after it (Subst:RelProps).
+    # This matches the substitutions the library defines on the group's own
+    # references (e.g. Fill_Media1 -> Fill_Media1__ServiceControl). A trailing
+    # variant letter (e.g. Lock04a) is stripped, so linked variables do not
+    # carry the letter index and may be shared between variants.
     node_subs = subs
     name = elem_name(elem)
     if name and name.startswith('HMI_Assembly_'):
         parts = name.split('_')
-        if len(parts) >= 2:
-            last = re.sub(r'(?<=\d)[a-z]$', '', parts[-1])
-            destination = f'{last}__{parts[-2]}'
+        if len(parts) >= 4:
+            variant = re.sub(r'(?<=\d)[a-z]$', '', '_'.join(parts[3:]))
+            destination = f'{variant}__{parts[2]}'
+        elif len(parts) == 3:
+            destination = f'{parts[2]}__{parts[1]}'
+        else:
+            destination = None
+        if destination:
             node_subs = subs + [(make_substituter('*Dummy*', destination), True)]
     scale_geometry(node, sx, sy)
     apply_substitutions(node, node_subs)
