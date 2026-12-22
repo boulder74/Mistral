@@ -260,7 +260,89 @@ def collect_own_expprops(elem):
     return result
 
 
-def apply_own_expprops(targets, own_expprops, subs, warnings):
+GEOM_POS_X = {'StartX'}
+GEOM_POS_Y = {'StartY'}
+GEOM_SCALE_X = {'Width', 'OriginalWidth', 'CornerAll_X', 'CornerLeftTop_X',
+                'CornerRightTop_X', 'CornerRightBottom_X', 'CornerLeftBottom_X'}
+GEOM_SCALE_Y = {'Height', 'OriginalHeight', 'CornerAll_Y', 'CornerLeftTop_Y',
+                'CornerRightTop_Y', 'CornerRightBottom_Y', 'CornerLeftBottom_Y'}
+
+
+def transform_geometry(node, geom):
+    """Transform a geometry ExpProp value from the linked symbol's content
+    space into output space: position values get scale + offset, size and
+    corner values get scale only (mirroring scale_geometry)."""
+    sx, sy, dx, dy = geom
+    tag = node.tag
+    if tag == 'Coordinates':
+        if node.text:
+            trailing = node.text.endswith(';')
+            parts = []
+            for pair in node.text.split(';'):
+                if not pair:
+                    continue
+                x, y = pair.split('/')
+                parts.append(f'{fmt(float(x) * sx)}/{fmt(float(y) * sy)}')
+            node.text = ';'.join(parts) + (';' if trailing else '')
+        return node
+    if not node.text:
+        return node
+    try:
+        v = float(node.text)
+    except ValueError:
+        return node
+    if tag in GEOM_POS_X:
+        node.text = fmt(v * sx + dx)
+    elif tag in GEOM_POS_Y:
+        node.text = fmt(v * sy + dy)
+    elif tag in GEOM_SCALE_X:
+        node.text = fmt(v * sx)
+    elif tag in GEOM_SCALE_Y:
+        node.text = fmt(v * sy)
+    return node
+
+
+def has_own_visibility_var(elem):
+    """True if the element carries own visibility settings: a VisVariable
+    wrapper with a non-empty variable name."""
+    for c in elem:
+        if c.get('ExternalVisualName') == 'VisibilityVariable':
+            for tag in ('SymVarName', 'ProjectVar'):
+                v = c.find(tag)
+                if v is not None and v.text and v.text.strip():
+                    return True
+    return False
+
+
+def apply_own_visibility(ref, node, subs):
+    """Apply the reference's own visibility settings (variable wrapper and
+    from/to limits) to a resolved content root element."""
+    vis = None
+    for c in ref:
+        if c.get('ExternalVisualName') == 'VisibilityVariable':
+            vis = c
+            break
+    if vis is None:
+        return
+    vis = copy.deepcopy(vis)
+    apply_substitutions(vis, subs)
+    idx = None
+    for j, c in enumerate(list(node)):
+        if c.get('ExternalVisualName') == 'VisibilityVariable':
+            if idx is None:
+                idx = j
+            node.remove(c)
+    node.insert(idx if idx is not None else len(node), vis)
+    for tag in ('VisibilityType', 'VisibilityFromLimit', 'VisibilityFrom', 'VisibilityTo'):
+        src_el = ref.find(tag)
+        dst = node.find(tag)
+        if src_el is not None:
+            if dst is None:
+                dst = ET.SubElement(node, tag)
+            dst.text = src_el.text
+
+
+def apply_own_expprops(targets, own_expprops, subs, warnings, geom=None):
     """Apply a reference's own ExpProps (Element.Property or path /#/) to the
     resolved content. Values are substituted with the composed substitutions."""
     for name, value_xml in own_expprops:
@@ -340,6 +422,8 @@ def apply_own_expprops(targets, own_expprops, subs, warnings):
                     dst.text = src.text
             continue
         # Simple property: replace or append the property element
+        if geom is not None:
+            value_node = transform_geometry(value_node, geom)
         for c in list(current):
             if c.tag == prop or c.tag == value_node.tag:
                 current.remove(c)
@@ -422,7 +506,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
                 x.text = fmt(num(node, 'StartX') + num(ref, 'StartX') * sx)
             if y is not None:
                 y.text = fmt(num(node, 'StartY') + num(ref, 'StartY') * sy)
-            apply_own_expprops([node], own_expprops, own_subs, warnings)
+            apply_own_expprops([node], own_expprops, own_subs, warnings, geom=(child_scale[0], child_scale[1], num(ref, 'StartX') * sx, num(ref, 'StartY') * sy))
             return [node]
         group = copy.deepcopy(ref)
         strip_reference_fields(group)
@@ -431,7 +515,10 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
         apply_substitutions(group, own_subs)
         for c in linked:
             group.append(c)
-        apply_own_expprops([group], own_expprops, own_subs, warnings)
+        if has_own_visibility_var(ref):
+            for c in linked:
+                apply_own_visibility(ref, c, own_subs)
+        apply_own_expprops([group], own_expprops, own_subs, warnings, geom=(child_scale[0], child_scale[1], 0.0, 0.0))
         return [group]
 
     if etype == '129' and link is not None and link.text:
@@ -458,7 +545,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
             node.remove(c)
         for c in linked:
             node.append(c)
-        apply_own_expprops([node], own_expprops, own_subs, warnings)
+        apply_own_expprops([node], own_expprops, own_subs, warnings, geom=(sx * ref_sx, sy * ref_sy, 0.0, 0.0))
         return [node]
 
     # Native element or plain group
