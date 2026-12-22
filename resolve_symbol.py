@@ -704,6 +704,18 @@ def serialize(root):
     return '<?xml version="1.0" encoding="utf-8"?>\n' + xml
 
 
+def strip_native_expprops(elem):
+    """Native zenon elements (buttons, numerical values, dynamic texts,
+    groups) must not carry ExpProps nodes; only symbol references
+    (TYPE=130) may have exported symbol properties."""
+    for e in elem.iter():
+        if not e.tag.startswith('Elements_') or e.get('TYPE') == '130':
+            continue
+        for c in list(e):
+            if c.tag.startswith('ExpProps'):
+                e.remove(c)
+
+
 def main():
     symbols = load_symbols(LIBRARY)
     print(f'Loaded {len(symbols)} symbols from library')
@@ -789,6 +801,8 @@ def main():
     if len(warnings) > 30:
         print(f'... and {len(warnings) - 30} more warnings')
     print(f'Total warnings: {len(warnings)}')
+
+    strip_native_expprops(screen_root)
 
     with open(OUTPUT, 'w', encoding='utf-8') as f:
         f.write(serialize(screen_root))
