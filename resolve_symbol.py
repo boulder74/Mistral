@@ -287,17 +287,24 @@ def apply_own_expprops(targets, own_expprops, subs, warnings):
             if wrapper is None:
                 warnings.append(f'Variable wrapper not found for {name} ({value_node.tag})')
                 continue
-            sv = value_node.find('SymVarName')
+            name_child = value_node.find('SymVarName')
+            if name_child is None:
+                name_child = value_node.find('Name')
+            main_name = name_child.text if name_child is not None and name_child.text else value_node.text
             if wrapper.get('ExternalVisualName') is None:
                 # Direct element storage: variable name as text content
-                wrapper.text = sv.text if sv is not None else value_node.text
+                wrapper.text = main_name
                 continue
-            for tag in ('ProjectVar', 'SymVarName', 'SymVarTagNr'):
-                src = value_node.find(tag)
-                dst = wrapper.find(tag)
-                if src is not None:
-                    if dst is None:
-                        dst = ET.SubElement(wrapper, tag)
+            # zenon fills the project child (ProjectVar/ProjectFunction) with
+            # the resolved name as well; other children are copied as-is and
+            # empty value children never clear existing wrapper content.
+            for src in value_node:
+                dst = wrapper.find(src.tag)
+                if dst is None:
+                    dst = ET.SubElement(wrapper, src.tag)
+                if src.tag in ('ProjectVar', 'ProjectFunction'):
+                    dst.text = src.text if src.text else main_name
+                elif src.text:
                     dst.text = src.text
             continue
         # Simple property: replace or append the property element
@@ -482,20 +489,33 @@ def dedupe_tree(parent):
 
 
 def fill_project_vars(elem):
-    """zenon fills ProjectVar with the (substituted) SymVarName for named
-    variable wrappers copied from library symbols."""
+    """zenon fills the project child of named wrappers copied from library
+    symbols: ProjectVar = SymVarName for variable wrappers, ProjectFunction =
+    Name for function wrappers."""
     for wrapper in elem.iter():
-        if not (wrapper.tag.endswith('Variable_0') or wrapper.tag.endswith('Var_0')):
+        evn = wrapper.get('ExternalVisualName')
+        if not evn:
             continue
-        sv = wrapper.find('SymVarName')
-        if sv is None or not sv.text or not sv.text.strip():
-            continue
-        pv = wrapper.find('ProjectVar')
-        if pv is None:
-            pv = ET.Element('ProjectVar')
-            wrapper.insert(0, pv)
-        if not pv.text or not pv.text.strip():
-            pv.text = sv.text
+        if evn.endswith('Variable') or evn.endswith('Var'):
+            sv = wrapper.find('SymVarName')
+            if sv is None or not sv.text or not sv.text.strip():
+                continue
+            pv = wrapper.find('ProjectVar')
+            if pv is None:
+                pv = ET.Element('ProjectVar')
+                wrapper.insert(0, pv)
+            if not pv.text or not pv.text.strip():
+                pv.text = sv.text
+        elif evn == 'Function':
+            name = wrapper.find('Name')
+            if name is None or not name.text or not name.text.strip():
+                continue
+            pf = wrapper.find('ProjectFunction')
+            if pf is None:
+                pf = ET.Element('ProjectFunction')
+                wrapper.insert(0, pf)
+            if not pf.text or not pf.text.strip():
+                pf.text = name.text
 
 
 def rename_letter_suffixes(elem):
@@ -616,6 +636,7 @@ def main():
     rename_letter_suffixes(resolved)
     dedupe_tree(resolved)
     renumber(resolved)
+    fill_project_vars(resolved)
 
     picture.append(resolved)
     renumber(picture)
