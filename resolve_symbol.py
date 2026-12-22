@@ -4,18 +4,30 @@
 Rules implemented (derived from Buffer_1_Compact -> Buffer_1_Compact_Resolved):
 1. A TYPE=130 element links to a symbol in the project library via LinkName.
 2. Resolving replaces the reference with the linked symbol's content:
-   - exactly one child  -> the child is inlined
+   - exactly one child  -> the child is inlined (offset by the reference position)
    - multiple children  -> a TYPE=129 group named after the reference is created
 3. TYPE=129 groups are kept; their children are resolved recursively.
 4. Substitutions (SubstituteSource -> SubstituteDestination, '*' wildcards)
    are applied at every reference level and composed across levels.
    Each text node is substituted exactly once with its composed substitution set.
-5. ExpProps_N entries override properties at paths like
+5. Assembly groups (HMI_Assembly_*) define a default substitution derived from
+   their name: Dummy -> <last>__<second-to-last> (Subst:RelProps).
+6. GEOMETRY: zenon scales the linked symbol's content to the reference frame.
+   scale = reference.Width/Height / symbol.OriginalWidth/OriginalHeight.
+   This scaling is composed across all nesting levels and applied to
+   StartX/StartY/Width/Height/OriginalWidth/OriginalHeight, rectangle corners
+   and polygon/polyline Coordinates, so the resolved element has exactly the
+   same geometry as the original symbol instance.
+7. Every TYPE=129 group gets OriginalWidth/OriginalHeight = Width/Height, so
+   zenon renders child elements at face value (no additional scaling).
+8. ExpProps_N entries override properties at paths like
    Group/#/Element/#/Element.Property (separator '/#/'). Paths are applied
    during resolution so they also reach inside expanded references.
-6. Result element is renamed '<Name>_Resolved', TYPE=129, reference position kept.
-7. Sibling names are deduplicated with _1, _2, ... suffixes; Elements_N tags
-   are renumbered sequentially per parent.
+   Property values are expressed in the library content space and are scaled
+   together with the target element.
+9. Result element is renamed '<Name>_Resolved', TYPE=129, reference frame kept.
+10. Sibling names are deduplicated with _1, _2, ... suffixes; Elements_N tags
+    are renumbered sequentially per parent.
 """
 import copy
 import os
@@ -28,6 +40,60 @@ SCREEN = '/tmp/agent-files/session-uploads-87176bb1/01a29d4b-56ca-7089-a96b-0519
 OUTPUT = '/workspace/Stirrer_2__Compact_Resolved.XML'
 REFERENCE_NAME = 'HMI_Device_Compact'
 MAX_DEPTH = 25
+
+GEOM_X = ['StartX', 'Width', 'OriginalWidth', 'CornerAll_X', 'CornerLeftTop_X',
+          'CornerRightTop_X', 'CornerRightBottom_X', 'CornerLeftBottom_X']
+GEOM_Y = ['StartY', 'Height', 'OriginalHeight', 'CornerAll_Y', 'CornerLeftTop_Y',
+          'CornerRightTop_Y', 'CornerRightBottom_Y', 'CornerLeftBottom_Y']
+
+
+def fmt(x):
+    if abs(x - round(x)) < 1e-9:
+        return str(int(round(x)))
+    return f'{x:.4f}'.rstrip('0').rstrip('.')
+
+
+def num(elem, tag, default=0.0):
+    e = elem.find(tag)
+    if e is None or not e.text:
+        return default
+    try:
+        return float(e.text)
+    except ValueError:
+        return default
+
+
+def content_size(symbol):
+    """Coordinate space of a symbol's children: OriginalWidth/Height."""
+    w = num(symbol, 'OriginalWidth', num(symbol, 'Width'))
+    h = num(symbol, 'OriginalHeight', num(symbol, 'Height'))
+    return w, h
+
+
+def scale_geometry(elem, sx, sy):
+    """Scale an element's own geometry (not its children) by (sx, sy)."""
+    for tag in GEOM_X:
+        e = elem.find(tag)
+        if e is not None and e.text:
+            v = float(e.text)
+            if v != -1:
+                e.text = fmt(v * sx)
+    for tag in GEOM_Y:
+        e = elem.find(tag)
+        if e is not None and e.text:
+            v = float(e.text)
+            if v != -1:
+                e.text = fmt(v * sy)
+    c = elem.find('Coordinates')
+    if c is not None and c.text:
+        trailing = c.text.endswith(';')
+        parts = []
+        for pair in c.text.split(';'):
+            if not pair:
+                continue
+            x, y = pair.split('/')
+            parts.append(f'{fmt(float(x) * sx)}/{fmt(float(y) * sy)}')
+        c.text = ';'.join(parts) + (';' if trailing else '')
 
 
 def load_symbols(path):
@@ -51,11 +117,6 @@ def elem_name(elem):
 
 
 def make_substituter(source, destination, match_case=False):
-    """Build a substitution function from a zenon substitute pattern.
-
-    'Buffer_*' -> 'Buffer_1_' replaces literal 'Buffer_' with 'Buffer_1_'.
-    '*Dummy*' -> 'PIT01__AnaMon' replaces literal 'Dummy'.
-    """
     literals = [p for p in source.split('*') if p]
     if not literals:
         return lambda text: text
@@ -73,7 +134,6 @@ def make_substituter(source, destination, match_case=False):
 
 
 def element_substitutions(elem, inherited):
-    """Compose substitutions of a reference element with inherited ones."""
     subs = list(inherited)
     src = elem.find('SubstituteSource')
     dst = elem.find('SubstituteDestination')
@@ -87,7 +147,6 @@ def element_substitutions(elem, inherited):
 
 
 def apply_substitutions(elem, subs):
-    """Apply substitution functions to all text nodes of an element tree."""
     for node in elem.iter():
         if node.tag in ('Name', 'VisualName'):
             for func, on_name in subs:
@@ -100,7 +159,6 @@ def apply_substitutions(elem, subs):
 
 
 def dedup_name(parent, node):
-    """Ensure unique Name among siblings, appending _1, _2, ..."""
     name_elem = node.find('Name')
     if name_elem is None or not name_elem.text:
         return
@@ -127,7 +185,7 @@ def strip_reference_fields(elem):
     for tag in ['LinkName', 'SubstituteSource', 'SubstituteDestination',
                 'SubstituteOnName', 'SubstituteMatchCase', 'SubstituteCombinedName',
                 'SubstituteInterlockings', 'MultipleSubstitution',
-                'SubstituteOnlyOnceInstantiated', 'PropSymbolNumber']:
+                'SubstituteOnlyOnceInstantiated']:
         for e in elem.findall(tag):
             elem.remove(e)
     for e in list(elem):
@@ -148,12 +206,7 @@ def apply_property(node, prop, value_xml, warnings):
     node.append(value_node)
 
 
-def resolve_symbol_children(symbol_name, subs, symbols, depth, warnings, expprops):
-    """Resolve direct children of a library symbol.
-
-    expprops: list of (parts, value_xml) navigation entries whose first part
-    should match child names.
-    """
+def resolve_symbol_children(symbol_name, subs, symbols, depth, warnings, expprops, scale):
     if depth > MAX_DEPTH:
         warnings.append(f'Max depth reached at {symbol_name}')
         return []
@@ -161,7 +214,6 @@ def resolve_symbol_children(symbol_name, subs, symbols, depth, warnings, expprop
     if symbol is None:
         warnings.append(f'Symbol not found in library: {symbol_name}')
         return []
-    # Convert to (parts, prop=None, value) form
     exp = [(list(parts), None, value) for parts, value in expprops]
     result = []
     matched = set()
@@ -180,7 +232,7 @@ def resolve_symbol_children(symbol_name, subs, symbols, depth, warnings, expprop
             elif first == cname:
                 child_exp.append((parts[1:], None, value))
                 matched.add(i)
-        for rc in resolve_element(child, subs, symbols, depth + 1, warnings, child_exp):
+        for rc in resolve_element(child, subs, symbols, depth + 1, warnings, child_exp, scale):
             result.append(rc)
     for i, (parts, prop, value) in enumerate(exp):
         if parts and i not in matched:
@@ -188,11 +240,8 @@ def resolve_symbol_children(symbol_name, subs, symbols, depth, warnings, expprop
     return result
 
 
-def resolve_element(elem, subs, symbols, depth, warnings, expprops):
-    """Resolve one element; returns list of nodes replacing it.
-
-    expprops: list of (parts, prop, value).
-    """
+def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
+    sx, sy = scale
     etype = elem.get('TYPE')
     link = elem.find('LinkName')
     cname = elem_name(elem)
@@ -202,41 +251,77 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops):
 
     if etype == '130' and link is not None and link.text:
         own_subs = element_substitutions(elem, subs)
-        linked = resolve_symbol_children(link.text, own_subs, symbols, depth, warnings, nav_exp)
+        # Working copy of the reference with its own property overrides applied
+        # (ExpProp values are expressed in the library content space).
+        ref = copy.deepcopy(elem)
+        for parts, prop, value in prop_exp:
+            apply_property(ref, prop, value, warnings)
+        linked_symbol = symbols.get(link.text)
+        if linked_symbol is None:
+            warnings.append(f'Symbol not found in library: {link.text}')
+            scale_geometry(ref, sx, sy)
+            apply_substitutions(ref, subs)
+            return [ref]
+        cw, ch = content_size(linked_symbol)
+        rw, rh = num(ref, 'Width'), num(ref, 'Height')
+        ref_sx = rw / cw if cw > 0 else 1.0
+        ref_sy = rh / ch if ch > 0 else 1.0
+        child_scale = (sx * ref_sx, sy * ref_sy)
+        linked = resolve_symbol_children(link.text, own_subs, symbols, depth, warnings, nav_exp, child_scale)
         if not linked:
-            node = copy.deepcopy(elem)
-            apply_substitutions(node, subs)
-            targets = [node]
-        elif len(linked) == 1:
-            targets = linked
-        else:
-            group = copy.deepcopy(elem)
-            strip_reference_fields(group)
-            group.set('TYPE', '129')
-            apply_substitutions(group, own_subs)
-            for c in linked:
-                group.append(c)
-            targets = [group]
-        for t in targets:
-            for parts, prop, value in prop_exp:
-                apply_property(t, prop, value, warnings)
-        return targets
+            scale_geometry(ref, sx, sy)
+            apply_substitutions(ref, subs)
+            return [ref]
+        if len(linked) == 1:
+            node = linked[0]
+            # Inline: shift the child by the reference position (in output space)
+            x = node.find('StartX')
+            y = node.find('StartY')
+            if x is not None:
+                x.text = fmt(num(node, 'StartX') + num(ref, 'StartX') * sx)
+            if y is not None:
+                y.text = fmt(num(node, 'StartY') + num(ref, 'StartY') * sy)
+            return [node]
+        group = copy.deepcopy(ref)
+        strip_reference_fields(group)
+        group.set('TYPE', '129')
+        scale_geometry(group, sx, sy)
+        apply_substitutions(group, own_subs)
+        for c in linked:
+            group.append(c)
+        return [group]
 
     if etype == '129' and link is not None and link.text:
         own_subs = element_substitutions(elem, subs)
-        linked = resolve_symbol_children(link.text, own_subs, symbols, depth, warnings, nav_exp)
         node = copy.deepcopy(elem)
+        for parts, prop, value in prop_exp:
+            apply_property(node, prop, value, warnings)
         strip_reference_fields(node)
+        linked_symbol = symbols.get(link.text)
+        linked = []
+        if linked_symbol is not None:
+            cw, ch = content_size(linked_symbol)
+            rw, rh = num(node, 'Width'), num(node, 'Height')
+            ref_sx = rw / cw if cw > 0 else 1.0
+            ref_sy = rh / ch if ch > 0 else 1.0
+            linked = resolve_symbol_children(link.text, own_subs, symbols, depth, warnings,
+                                             nav_exp, (sx * ref_sx, sy * ref_sy))
+        else:
+            warnings.append(f'Symbol not found in library: {link.text}')
+        scale_geometry(node, sx, sy)
         apply_substitutions(node, own_subs)
         for c in own_children(node):
             node.remove(c)
         for c in linked:
             node.append(c)
-        for parts, prop, value in prop_exp:
-            apply_property(node, prop, value, warnings)
         return [node]
 
     # Native element or plain group
+    node = copy.deepcopy(elem)
+    for parts, prop, value in prop_exp:
+        apply_property(node, prop, value, warnings)
+    for c in own_children(node):
+        node.remove(c)
     # Assembly groups (HMI_Assembly_*) define a default substitution derived
     # from their name: Dummy -> <last>__<second-to-last> (Subst:RelProps).
     node_subs = subs
@@ -246,9 +331,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops):
         if len(parts) >= 2:
             destination = f'{parts[-1]}__{parts[-2]}'
             node_subs = subs + [(make_substituter('*Dummy*', destination), True)]
-    node = copy.deepcopy(elem)
-    for c in own_children(node):
-        node.remove(c)
+    scale_geometry(node, sx, sy)
     apply_substitutions(node, node_subs)
     for c in own_children(elem):
         ccname = elem_name(c)
@@ -263,30 +346,14 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops):
                     child_exp.append((parts[1:], p, value))
             elif first == ccname:
                 child_exp.append((parts[1:], None, value))
-        for rc in resolve_element(c, node_subs, symbols, depth + 1, warnings, child_exp):
+        for rc in resolve_element(c, node_subs, symbols, depth + 1, warnings, child_exp, scale):
             node.append(rc)
-    for parts, prop, value in prop_exp:
-        apply_property(node, prop, value, warnings)
-    # Remaining navigation expprops that match no child: warn
     for parts, value in nav_exp:
         first = parts[0]
         ename = first.rsplit('.', 1)[0] if '.' in first else first
         if not any(elem_name(c) == ename for c in own_children(elem)):
             warnings.append(f"ExpProp path not matched at {cname}: {'/#/'.join(parts)}")
     return [node]
-
-
-def apply_expprops_to_resolved_root(resolved, expprops, warnings):
-    """Apply any top-level ExpProps whose path has a single part."""
-    for exp in expprops:
-        name_elem = exp.find('Name')
-        value_elem = exp.find('ExpPropValue')
-        if name_elem is None or value_elem is None or not name_elem.text:
-            continue
-        parts = name_elem.text.split('/#/')
-        if len(parts) == 1 and '.' in parts[0]:
-            ename, prop = parts[0].rsplit('.', 1)
-            apply_property(resolved, prop, value_elem.text or '', warnings)
 
 
 def renumber(elem):
@@ -302,6 +369,25 @@ def dedupe_tree(parent):
     for c in own_children(parent):
         dedup_name(parent, c)
         dedupe_tree(c)
+
+
+def enforce_original_size(elem):
+    """For every TYPE=129 group set OriginalWidth/Height = Width/Height so
+    zenon renders children at face value in the coordinate space we wrote."""
+    for e in elem.iter():
+        if e.tag.startswith('Elements_') and e.get('TYPE') == '129':
+            w = e.find('Width')
+            h = e.find('Height')
+            ow = e.find('OriginalWidth')
+            oh = e.find('OriginalHeight')
+            if w is not None:
+                if ow is None:
+                    ow = ET.SubElement(e, 'OriginalWidth')
+                ow.text = w.text
+            if h is not None:
+                if oh is None:
+                    oh = ET.SubElement(e, 'OriginalHeight')
+                oh.text = h.text
 
 
 def serialize(root):
@@ -339,8 +425,17 @@ def main():
                 expprops.append((n.text.split('/#/'), v.text or ''))
     print(f'Substitutions: {len(subs)}, ExpProps: {len(expprops)}')
 
+    root_symbol = symbols.get(link)
+    if root_symbol is None:
+        print(f'Root symbol {link} not found in library')
+        sys.exit(1)
+    cw, ch = content_size(root_symbol)
+    top_scale = (num(reference, 'Width') / cw if cw > 0 else 1.0,
+                 num(reference, 'Height') / ch if ch > 0 else 1.0)
+    print(f'Top-level scale: {top_scale[0]:.4f} x {top_scale[1]:.4f}')
+
     warnings = []
-    children = resolve_symbol_children(link, subs, symbols, 0, warnings, expprops)
+    children = resolve_symbol_children(link, subs, symbols, 0, warnings, expprops, top_scale)
     print(f'Resolved {len(children)} top-level children')
 
     resolved = copy.deepcopy(reference)
@@ -356,6 +451,17 @@ def main():
     for c in children:
         resolved.append(c)
 
+    # Match zenon's resolved-element structure
+    rw = resolved.find('Width')
+    rh = resolved.find('Height')
+    if rw is not None:
+        resolved.append(ET.Element('OriginalWidth'))
+        resolved.find('OriginalWidth').text = rw.text
+    if rh is not None:
+        resolved.append(ET.Element('OriginalHeight'))
+        resolved.find('OriginalHeight').text = rh.text
+
+    enforce_original_size(resolved)
     dedupe_tree(resolved)
     renumber(resolved)
 
@@ -383,21 +489,17 @@ def main():
             types[t] = types.get(t, 0) + 1
     print('Element types in resolved:', dict(sorted(types.items(), key=lambda x: int(x[0]) if x[0].isdigit() else -1)))
 
-    # Verify some substituted variables
     vars_found = set()
     for tag in ('ProjectVar', 'SymVarName'):
         for e in resolved.iter(tag):
             if e.text:
                 vars_found.add(e.text)
     print(f'Unique variables: {len(vars_found)}')
-    for v in sorted(vars_found)[:20]:
-        print(f'  {v}')
+    dummy_left = [v for v in vars_found if 'Dummy' in v]
+    print(f'Leftover Dummy variables: {len(dummy_left)}')
 
-    # Verify ExpProp application
     tooltips = [e.text for e in resolved.iter('Tooltip') if e.text and '@Stirrer@' in e.text]
     print(f'Tooltips containing @Stirrer@: {len(tooltips)}')
-    for t in tooltips[:8]:
-        print(f'  {t}')
 
 
 if __name__ == '__main__':
