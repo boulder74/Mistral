@@ -206,6 +206,107 @@ def apply_property(node, prop, value_xml, warnings):
     node.append(value_node)
 
 
+def find_target(root, name):
+    """Find an Elements_* node (including root itself) by Name."""
+    for c in root.iter():
+        if c.tag.startswith('Elements_'):
+            n = c.find('Name')
+            if n is not None and n.text == name:
+                return c
+    return None
+
+
+def collect_own_expprops(elem):
+    """Collect the reference's own ExpProps entries that carry a value."""
+    result = []
+    for e in elem:
+        if e.tag.startswith('ExpProps'):
+            n = e.find('Name')
+            v = e.find('ExpPropValue')
+            if n is not None and n.text and v is not None and v.text:
+                result.append((n.text, v.text))
+    return result
+
+
+def apply_own_expprops(targets, own_expprops, subs, warnings):
+    """Apply a reference's own ExpProps (Element.Property or path /#/) to the
+    resolved content. Values are substituted with the composed substitutions."""
+    for name, value_xml in own_expprops:
+        try:
+            value_node = ET.fromstring(value_xml)
+        except ET.ParseError:
+            warnings.append(f'ExpProp value not XML: {value_xml[:80]}')
+            continue
+        apply_substitutions(value_node, subs)
+        if '/#/' in name:
+            parts = name.split('/#/')
+            current = None
+            for t in targets:
+                current = find_target(t, parts[0])
+                if current is not None:
+                    break
+            if current is not None:
+                for part in parts[1:-1]:
+                    current = find_target(current, part)
+                    if current is None:
+                        break
+            last = parts[-1]
+        else:
+            elem_part, prop = name.rsplit('.', 1)
+            current = None
+            for t in targets:
+                current = find_target(t, elem_part)
+                if current is not None:
+                    break
+            last = prop
+            parts = None
+        if current is None:
+            warnings.append(f'ExpProp target not found: {name}')
+            continue
+        prop = last
+        if '/#/' in name and '.' in last:
+            elem_part, prop = last.rsplit('.', 1)
+            if elem_part:
+                nxt = find_target(current, elem_part)
+                if nxt is not None:
+                    current = nxt
+                else:
+                    warnings.append(f'ExpProp target not found: {name}')
+                    continue
+        # Variable definition format (Ver/MainVersion attributes): update the
+        # variable wrapper identified by ExternalVisualName, or a direct
+        # element with the same tag (e.g. DynMinVar/DynMaxVar).
+        if value_node.get('Ver') is not None:
+            wrapper = None
+            for c in current:
+                if c.get('ExternalVisualName') == value_node.tag:
+                    wrapper = c
+                    break
+            if wrapper is None:
+                wrapper = current.find(value_node.tag)
+            if wrapper is None:
+                warnings.append(f'Variable wrapper not found for {name} ({value_node.tag})')
+                continue
+            sv = value_node.find('SymVarName')
+            if wrapper.get('ExternalVisualName') is None:
+                # Direct element storage: variable name as text content
+                wrapper.text = sv.text if sv is not None else value_node.text
+                continue
+            for tag in ('ProjectVar', 'SymVarName', 'SymVarTagNr'):
+                src = value_node.find(tag)
+                dst = wrapper.find(tag)
+                if src is not None:
+                    if dst is None:
+                        dst = ET.SubElement(wrapper, tag)
+                    dst.text = src.text
+            continue
+        # Simple property: replace or append the property element
+        for c in list(current):
+            if c.tag == prop or c.tag == value_node.tag:
+                current.remove(c)
+        current.append(value_node)
+
+
 def resolve_symbol_children(symbol_name, subs, symbols, depth, warnings, expprops, scale):
     if depth > MAX_DEPTH:
         warnings.append(f'Max depth reached at {symbol_name}')
@@ -251,6 +352,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
 
     if etype == '130' and link is not None and link.text:
         own_subs = element_substitutions(elem, subs)
+        own_expprops = collect_own_expprops(elem)
         # Working copy of the reference with its own property overrides applied
         # (ExpProp values are expressed in the library content space).
         ref = copy.deepcopy(elem)
@@ -281,6 +383,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
                 x.text = fmt(num(node, 'StartX') + num(ref, 'StartX') * sx)
             if y is not None:
                 y.text = fmt(num(node, 'StartY') + num(ref, 'StartY') * sy)
+            apply_own_expprops([node], own_expprops, own_subs, warnings)
             return [node]
         group = copy.deepcopy(ref)
         strip_reference_fields(group)
@@ -289,10 +392,12 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
         apply_substitutions(group, own_subs)
         for c in linked:
             group.append(c)
+        apply_own_expprops([group], own_expprops, own_subs, warnings)
         return [group]
 
     if etype == '129' and link is not None and link.text:
         own_subs = element_substitutions(elem, subs)
+        own_expprops = collect_own_expprops(elem)
         node = copy.deepcopy(elem)
         for parts, prop, value in prop_exp:
             apply_property(node, prop, value, warnings)
@@ -314,6 +419,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
             node.remove(c)
         for c in linked:
             node.append(c)
+        apply_own_expprops([node], own_expprops, own_subs, warnings)
         return [node]
 
     # Native element or plain group
@@ -324,15 +430,19 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
         node.remove(c)
     # Assembly groups (HMI_Assembly_*) define a default substitution derived
     # from their name: Dummy -> <last>__<second-to-last> (Subst:RelProps).
+    # A trailing variant letter (e.g. Lock04a) is stripped, so linked variables
+    # do not carry the letter index and may be shared between variants.
     node_subs = subs
     name = elem_name(elem)
     if name and name.startswith('HMI_Assembly_'):
         parts = name.split('_')
         if len(parts) >= 2:
-            destination = f'{parts[-1]}__{parts[-2]}'
+            last = re.sub(r'(?<=\d)[a-z]$', '', parts[-1])
+            destination = f'{last}__{parts[-2]}'
             node_subs = subs + [(make_substituter('*Dummy*', destination), True)]
     scale_geometry(node, sx, sy)
     apply_substitutions(node, node_subs)
+    fill_project_vars(node)
     for c in own_children(elem):
         ccname = elem_name(c)
         child_exp = []
@@ -369,6 +479,41 @@ def dedupe_tree(parent):
     for c in own_children(parent):
         dedup_name(parent, c)
         dedupe_tree(c)
+
+
+def fill_project_vars(elem):
+    """zenon fills ProjectVar with the (substituted) SymVarName for named
+    variable wrappers copied from library symbols."""
+    for wrapper in elem.iter():
+        if not (wrapper.tag.endswith('Variable_0') or wrapper.tag.endswith('Var_0')):
+            continue
+        sv = wrapper.find('SymVarName')
+        if sv is None or not sv.text or not sv.text.strip():
+            continue
+        pv = wrapper.find('ProjectVar')
+        if pv is None:
+            pv = ET.Element('ProjectVar')
+            wrapper.insert(0, pv)
+        if not pv.text or not pv.text.strip():
+            pv.text = sv.text
+
+
+def rename_letter_suffixes(elem):
+    """Replace trailing variant letter suffixes in element Name/VisualName
+    (digit followed by a lowercase letter, e.g. Lock04a) with numeric
+    suffixes: a -> _1, b -> _2, c -> _3, ..."""
+    pattern = re.compile(r'^(.*\d)([a-z])$')
+    for e in elem.iter():
+        if not e.tag.startswith('Elements_'):
+            continue
+        for tag in ('Name', 'VisualName'):
+            n = e.find(tag)
+            if n is None or not n.text:
+                continue
+            m = pattern.match(n.text)
+            if m:
+                idx = ord(m.group(2)) - ord('a') + 1
+                n.text = f'{m.group(1)}_{idx}'
 
 
 def enforce_original_size(elem):
@@ -416,6 +561,12 @@ def main():
     link = reference.find('LinkName').text
     print(f'Resolving {REFERENCE_NAME} -> {link}')
     subs = element_substitutions(reference, [])
+    # zenon replaces the [PEAName] placeholder with the instance's substitution
+    # destination without the trailing underscore (e.g. Buffer_1_ -> Buffer_1).
+    dst_elem = reference.find('SubstituteDestination')
+    if dst_elem is not None and dst_elem.text:
+        pea_name = dst_elem.text.rstrip('_')
+        subs.append((lambda text, _pea=pea_name: text.replace('[PEAName]', _pea) if text else text, False))
     expprops = []
     for c in reference:
         if c.tag.startswith('ExpProps_'):
@@ -462,6 +613,7 @@ def main():
         resolved.find('OriginalHeight').text = rh.text
 
     enforce_original_size(resolved)
+    rename_letter_suffixes(resolved)
     dedupe_tree(resolved)
     renumber(resolved)
 
