@@ -221,6 +221,33 @@ def find_target(root, name):
     return None
 
 
+def has_own_wrapper_values(elem):
+    """True if the element carries own variable wrapper children
+    (ExternalVisualName) holding a non-empty value, e.g. a concrete
+    visibility variable set on a reference."""
+    for c in elem:
+        if not c.get('ExternalVisualName'):
+            continue
+        if c.text and c.text.strip():
+            return True
+        for tag in ('ProjectVar', 'SymVarName', 'Name', 'ProjectFunction'):
+            v = c.find(tag)
+            if v is not None and v.text and v.text.strip():
+                return True
+    return False
+
+
+def resize_to_parent_borders(child, parent):
+    """Resize a child element to the parent group's right and bottom borders,
+    keeping its left/top position."""
+    w = num(parent, 'Width') - num(child, 'StartX')
+    h = num(parent, 'Height') - num(child, 'StartY')
+    for tag, value in (('Width', w), ('Height', h)):
+        e = child.find(tag)
+        if e is not None:
+            e.text = fmt(value)
+
+
 def collect_own_expprops(elem):
     """Collect the reference's own ExpProps entries that carry a value."""
     result = []
@@ -386,7 +413,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
             scale_geometry(ref, sx, sy)
             apply_substitutions(ref, subs)
             return [ref]
-        if len(linked) == 1:
+        if len(linked) == 1 and not has_own_wrapper_values(ref):
             node = linked[0]
             # Inline: shift the child by the reference position (in output space)
             x = node.find('StartX')
@@ -463,6 +490,7 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
     scale_geometry(node, sx, sy)
     apply_substitutions(node, node_subs)
     fill_project_vars(node)
+    is_data_assembly = bool(name and name.startswith('HMI_Assembly_DataAssembly_'))
     for c in own_children(elem):
         ccname = elem_name(c)
         child_exp = []
@@ -477,6 +505,8 @@ def resolve_element(elem, subs, symbols, depth, warnings, expprops, scale):
             elif first == ccname:
                 child_exp.append((parts[1:], None, value))
         for rc in resolve_element(c, node_subs, symbols, depth + 1, warnings, child_exp, scale):
+            if is_data_assembly and ccname and ccname.startswith('HMI_Icon'):
+                resize_to_parent_borders(rc, node)
             node.append(rc)
     for parts, value in nav_exp:
         first = parts[0]
